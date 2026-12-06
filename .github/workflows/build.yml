@@ -1,12 +1,12 @@
 # 放置位置：儲存庫根目錄的 .github/workflows/build.yml
-# 支援：完整原始碼位於根目錄／子資料夾，或根目錄只有原始碼 ZIP。
+# 支援：根目錄的六份 V6 分割檔，或完整 V6 原始碼 ZIP。
 # ZIP 模式請使用 FracturedAges_Forge_1.20.1_Art_V6_Source.zip。
 # 此流程先檢查資源，再編譯並執行兩項 Forge GameTest；不會自動修復錯誤。
 name: Build Fractured Ages Art V6 JAR
 
-"on":
-  push:
-  workflow_dispatch:
+on:
+  push: {}
+  workflow_dispatch: {}
 
 permissions:
   contents: read
