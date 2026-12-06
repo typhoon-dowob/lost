@@ -21,6 +21,21 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Patch V6 Java compilation error
+        working-directory: source/FracturedAges-0.5.0-art-v6-source
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('src/main/java/dev/fracturedages/Content.java')
+          s = p.read_text(encoding='utf-8')
+          for line in (
+              'if(category.equals("wood"))((FireBlock)Blocks.FIRE).setFlammable(block,5,20);',
+              'if(kind.equals("leaves"))((FireBlock)Blocks.FIRE).setFlammable(block,30,60);',
+          ):
+              assert s.count(line) == 1, 'Unexpected Content.java version'
+              s = s.replace(line, '// Temporarily disabled: private FireBlock API')
+          p.write_text(s, encoding='utf-8')
+          PYFIX
       - name: Compile Forge mod
         working-directory: source/FracturedAges-0.5.0-art-v6-source
         run: |
