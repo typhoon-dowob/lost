@@ -4,8 +4,7 @@
 # 此流程先檢查資源，再編譯並執行兩項 Forge GameTest；不會自動修復錯誤。
 name: Build Fractured Ages Art V6 JAR
 
-on:
-  push: {}
+"on":
   workflow_dispatch: {}
 
 permissions:
@@ -94,3 +93,4 @@ jobs:
               return sorted(set(result))
 
           projects = find_projects(workspace)
+          if not projects:
