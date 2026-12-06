@@ -1,52 +1,73 @@
-name: Build V6 JAR
+# Upload this file to .github/workflows/build.yml.
+# Keep the V7 source .partNN files at the repository root. Manual start only.
+name: Build Fractured Ages V7 JAR
 "on":
   workflow_dispatch: {}
 permissions:
   contents: read
 jobs:
   build:
+    name: Forge 1.20.1 / Java 17 / V7
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - name: Merge and extract V6
-        run: |
-          set -euo pipefail
-          name=FracturedAges_Forge_1.20.1_Art_V6_Source.zip
-          cat "$name".part{01,02,03,04,05,06} > "$name"
-          echo "9b407719f2ef610b8c1704268a4ffe11b4e426d4bd6c4e2e19944c5f6280f247  $name" | sha256sum -c -
-          unzip -q "$name" -d source
-          test -f source/FracturedAges-0.5.0-art-v6-source/build.gradle
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Patch V6 Java compilation error
-        working-directory: source/FracturedAges-0.5.0-art-v6-source
-        run: |
-          python3 - <<'PYFIX'
-          from pathlib import Path
-          p = Path('src/main/java/dev/fracturedages/Content.java')
-          s = p.read_text(encoding='utf-8')
-          for line in (
-              'if(category.equals("wood"))((FireBlock)Blocks.FIRE).setFlammable(block,5,20);',
-              'if(kind.equals("leaves"))((FireBlock)Blocks.FIRE).setFlammable(block,30,60);',
-          ):
-              assert s.count(line) == 1, 'Unexpected Content.java version'
-              s = s.replace(line, '// Temporarily disabled: private FireBlock API')
-          p.write_text(s, encoding='utf-8')
-          PYFIX
-      - name: Compile Forge mod
-        working-directory: source/FracturedAges-0.5.0-art-v6-source
+      - name: Merge, verify and extract V7 source
         run: |
           set -euo pipefail
-          python3 tools/bootstrap.py
+          mkdir -p ci-logs
+          NAME="FracturedAges_Forge_1.20.1_World_V7_Source.zip"
+          if [[ -f "$NAME.part01" ]]; then
+            for i in $(seq -w 1 6); do
+              PART=$(printf '%02d' "$((10#$i))")
+              test -s "$NAME.part$PART" || { echo "Missing: $NAME.part$PART"; exit 1; }
+            done
+            : > "$NAME"
+            for i in $(seq 1 6); do
+              cat "$NAME.part$(printf '%02d' "$i")" >> "$NAME"
+            done
+          fi
+          echo "5bc216f9edde9f705141e1994c001344b62cc405379bb14573b5bb2886904df2  $NAME" | sha256sum --check - 2>&1 | tee ci-logs/source.log
+          unzip -q "$NAME" -d prepared
+          test -f "prepared/FracturedAges-0.6.0-world-v7-source/build.gradle"
+      - name: Validate V7 resources and structures
+        working-directory: prepared/FracturedAges-0.6.0-world-v7-source
+        run: |
+          set -euo pipefail
+          python3 -m pip install 'numpy>=1.26,<3' 'Pillow>=10,<13'
+          python3 tools/validate_v7.py --output "$GITHUB_WORKSPACE/ci-logs/resources.json" 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/validation.log"
+      - name: Compile and reobfuscate Forge JAR
+        working-directory: prepared/FracturedAges-0.6.0-world-v7-source
+        run: |
+          set -euo pipefail
+          python3 tools/bootstrap.py 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/bootstrap.log"
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=2 --stacktrace clean build reobfJar
-          test -s build/libs/fractured_ages-1.20.1-0.5.0-art-v6.jar
-      - name: Upload JAR
-        uses: actions/upload-artifact@v4
+          ./gradlew --no-daemon --max-workers=2 --stacktrace clean build reobfJar 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/gradle.log"
+          test -s build/libs/fractured_ages-1.20.1-0.6.0-world-v7.jar
+          sha256sum build/libs/fractured_ages-1.20.1-0.6.0-world-v7.jar > "$GITHUB_WORKSPACE/ci-logs/jar.sha256"
+      - name: Upload compiled JAR
+        uses: actions/upload-artifact@v7
         with:
-          name: FracturedAges-V6-JAR
-          path: source/FracturedAges-0.5.0-art-v6-source/build/libs/fractured_ages-1.20.1-0.5.0-art-v6.jar
+          name: FracturedAges-V7-JAR
+          path: prepared/FracturedAges-0.6.0-world-v7-source/build/libs/fractured_ages-1.20.1-0.6.0-world-v7.jar
           if-no-files-found: error
+          retention-days: 14
+      - name: Upload logs even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: FracturedAges-V7-logs
+          path: ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
