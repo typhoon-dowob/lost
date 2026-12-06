@@ -1,1 +1,359 @@
+# 放置位置：儲存庫根目錄的 .github/workflows/build.yml
+# 支援：完整原始碼位於根目錄／子資料夾，或根目錄只有原始碼 ZIP。
+# ZIP 模式請使用 FracturedAges_Forge_1.20.1_Art_V6_Source.zip。
+# 此流程先檢查資源，再編譯並執行兩項 Forge GameTest；不會自動修復錯誤。
+name: Build Fractured Ages Art V6 JAR
+
+"on":
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Forge 1.20.1 / Java 17
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Reassemble and verify V6 source ZIP
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import zipfile
+          name = "FracturedAges_Forge_1.20.1_Art_V6_Source.zip"
+          expected = "9b407719f2ef610b8c1704268a4ffe11b4e426d4bd6c4e2e19944c5f6280f247"
+          parts = [Path(f"{name}.part{i:02}") for i in range(1, 7)]
+          found = set(Path('.').glob(name + '.part*'))
+          if found:
+              if found != set(parts):
+                  raise SystemExit("Missing or unexpected source parts: " + str(set(parts) ^ found))
+              with open(name, 'wb') as output:
+                  for part in parts:
+                      output.write(part.read_bytes())
+          archive = Path(name)
+          if not archive.is_file():
+              raise SystemExit("Upload all V6 source parts to the repository root.")
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+              raise SystemExit("Source ZIP SHA-256 mismatch.")
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise SystemExit("Corrupt ZIP entry.")
+          print("Verified V6 source ZIP:", archive.stat().st_size, "bytes")
+          PY
+
+      - name: Locate source project or extract source ZIP
+        id: project
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ci-logs"
+          python3 - <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/source.log"
+          import os
+          import shutil
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          metadata = "src/main/resources/META-INF/mods.toml"
+          ignored = {".git", ".gradle", "build", "run", "node_modules", "__pycache__"}
+
+          def find_projects(base):
+              result = []
+              for current, dirs, files in os.walk(base, followlinks=False):
+                  dirs[:] = [d for d in dirs if d not in ignored]
+                  path = Path(current)
+                  manifest = path / metadata
+                  if (
+                      "build.gradle" in files
+                      and (path / "settings.gradle").is_file()
+                      and (path / "src/main/java").is_dir()
+                      and manifest.is_file()
+                      and "fractured_ages" in manifest.read_text(encoding="utf-8")
+                  ):
+                      result.append(path.resolve())
+              return sorted(set(result))
+
+          projects = find_projects(workspace)
+          if not projects:
+              candidates = []
+              for archive in sorted(workspace.glob("*.zip")):
+                  if not zipfile.is_zipfile(archive):
+                      continue
+                  with zipfile.ZipFile(archive) as bundle:
+                      names = set(bundle.namelist())
+                      for name in names:
+                          if name != "build.gradle" and not name.endswith("/build.gradle"):
+                              continue
+                          prefix = name[:-len("build.gradle")]
+                          manifest = prefix + metadata
+                          if (
+                              prefix + "settings.gradle" in names
+                              and manifest in names
+                              and b"fractured_ages" in bundle.read(manifest)
+                          ):
+                              candidates.append((archive, prefix))
+
+              if len(candidates) != 1:
+                  raise SystemExit(
+                      "Expected one Fractured Ages source ZIP at the repository root, "
+                      f"but found {len(candidates)} matching projects. "
+                      "Upload the original source ZIP, or keep only one source version."
+                  )
+
+              archive, prefix = candidates[0]
+              destination = Path(os.environ["RUNNER_TEMP"]) / "fractured-ages-source"
+              if destination.exists():
+                  shutil.rmtree(destination)
+              destination.mkdir(parents=True)
+              destination = destination.resolve()
+
+              with zipfile.ZipFile(archive) as bundle:
+                  # Reject unsafe paths, symlinks and excessively large archives.
+                  if sum(item.file_size for item in bundle.infolist()) > 2_000_000_000:
+                      raise SystemExit("Source ZIP exceeds the 2 GB uncompressed limit.")
+                  for item in bundle.infolist():
+                      name = item.filename
+                      path = PurePosixPath(name)
+                      target = (destination / name).resolve()
+                      if (
+                          path.is_absolute()
+                          or ".." in path.parts
+                          or "\\" in name
+                          or "\n" in name
+                          or "\r" in name
+                          or not target.is_relative_to(destination)
+                          or stat.S_ISLNK(item.external_attr >> 16)
+                      ):
+                          raise SystemExit(f"Unsafe ZIP entry: {name!r}")
+                  bundle.extractall(destination)
+              print(f"Extracted source ZIP: {archive.name}")
+              projects = find_projects(destination)
+
+          if len(projects) != 1:
+              raise SystemExit(
+                  "Keep exactly one unpacked Fractured Ages project. Found: "
+                  + ", ".join(str(p) for p in projects)
+              )
+          project = projects[0]
+          import json
+          profiles_file = project / "src/main/resources/data/fractured_ages/colossi.json"
+          if not profiles_file.is_file() or json.loads(profiles_file.read_text(encoding="utf-8")).get("revision") != 3:
+              raise SystemExit("This workflow requires the complete 0.5.0 Art V6 project. Remove stale unpacked V1/V2 source first.")
+          mesh_manifest = project / "art/v6/manifest.json"
+          if not mesh_manifest.is_file() or json.loads(mesh_manifest.read_text(encoding="utf-8")).get("revision") != "0.5.0-art-v6":
+              raise SystemExit("V6 concept-faithful source is required. Remove stale unpacked V3 sources and old ZIPs.")
+          if any(c in str(project) for c in "\r\n"):
+              raise SystemExit("Project path must not contain line breaks.")
+          if not (project / "tools/bootstrap.py").is_file():
+              raise SystemExit("Missing tools/bootstrap.py. Upload the complete source package.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"path={project}\n")
+          print(f"Project directory: {project}")
+          print("Existing unpacked source takes precedence over a source ZIP.")
+          PY
+
+      - name: Install Java 17 JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Validate V6 meshes and retained V3 resources
+        working-directory: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          python3 tools/check_v6.py 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/mesh-checks.log"
+          python3 tools/check_v3.py 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/resource-checks.log"
+          mkdir -p "$RUNNER_TEMP/fractured-rule-tests"
+          javac --release 17 -encoding UTF-8 -d "$RUNNER_TEMP/fractured-rule-tests" \
+            src/main/java/dev/fracturedages/TimelineRules.java \
+            src/main/java/dev/fracturedages/ColossusRules.java \
+            tests/java/TimelineRulesTest.java tests/java/ColossusRulesTest.java
+          java -cp "$RUNNER_TEMP/fractured-rule-tests" TimelineRulesTest | tee "$GITHUB_WORKSPACE/ci-logs/timeline-rules.log"
+          java -cp "$RUNNER_TEMP/fractured-rule-tests" ColossusRulesTest | tee "$GITHUB_WORKSPACE/ci-logs/colossus-rules.log"
+
+      - name: Download and verify official Forge Gradle Wrapper
+        working-directory: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          # The project's bootstrap downloads Forge 1.20.1-47.4.10 MDK,
+          # checks its pinned hash, then extracts only the wrapper files.
+          for attempt in 1 2 3; do
+            if python3 tools/bootstrap.py 2>&1 | tee -a "$GITHUB_WORKSPACE/ci-logs/bootstrap.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to download/verify the official Gradle Wrapper."
+              exit 1
+            fi
+            sleep 10
+          done
+          test -s gradlew
+          test -s gradle/wrapper/gradle-wrapper.jar
+          test -s gradle/wrapper/gradle-wrapper.properties
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/java-version.log"
+
+      - name: Compile and reobfuscate mod
+        working-directory: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          # pipefail preserves the Gradle failure status even when using tee.
+          ./gradlew --no-daemon --max-workers=2 --stacktrace --console=plain \
+            clean build reobfJar 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/gradle-build.log"
+
+      - name: Run actual Forge GameTest smoke tests
+        working-directory: ${{ steps.project.outputs.path }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # This launches a real headless Minecraft/Forge test server, not a mocked Java VM.
+          # Any required test failure (or zero discovered project tests) blocks the JAR artifact.
+          ./gradlew --no-daemon --max-workers=2 --stacktrace --console=plain \
+            runGameTestServer 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/gametest-server.log"
+          grep -Fq "COLOSSUS_TEST_OK registriesAndArenaTemplates" "$GITHUB_WORKSPACE/ci-logs/gametest-server.log"
+          grep -Fq "COLOSSUS_TEST_OK multipartIdsAndSaveRoundTrip" "$GITHUB_WORKSPACE/ci-logs/gametest-server.log"
+          echo "Both V3 test markers present. Client rendering and multiplayer gameplay still need manual tests."
+
+      - name: Check and collect compiled JAR
+        working-directory: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-logs/package-check.log"
+          import hashlib
+          import os
+          import shutil
+          import zipfile
+          from pathlib import Path
+
+          jars = [
+              path for path in Path("build/libs").glob("fractured_ages-1.20.1-*.jar")
+              if not path.name.endswith(("-sources.jar", "-javadoc.jar", "-dev.jar"))
+          ]
+          if len(jars) != 1:
+              raise SystemExit(f"Expected exactly one compiled mod JAR, found {len(jars)}.")
+          jar = jars[0]
+          if jar.name != "fractured_ages-1.20.1-0.5.0-art-v6.jar":
+              raise SystemExit(f"Unexpected version: {jar.name}")
+          with zipfile.ZipFile(jar) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("JAR integrity check failed.")
+              for required in (
+                  "META-INF/mods.toml",
+                  "dev/fracturedages/FracturedAges.class",
+                  "data/fractured_ages/catalog.json",
+                  "data/fractured_ages/colossi.json",
+                  "data/fractured_ages/dimension/colossus_arena.json",
+                  "data/fractured_ages/structures/colossus/primordial_observer.nbt",
+                  "dev/fracturedages/ColossusArenas.class",
+                  "dev/fracturedages/ColossusPart.class",
+                  "dev/fracturedages/ColossusCombat.class",
+                  "dev/fracturedages/client/MeshRig.class",
+                  "assets/fractured_ages/entity_meshes/aion.json",
+                  "assets/fractured_ages/entity_meshes/nameless_gatekeeper.json",
+                  "assets/fractured_ages/textures/entity/v6/nameless_gatekeeper.png",
+                  "assets/fractured_ages/textures/entity/v6/eternal_emperor.png",
+                  "assets/fractured_ages/textures/entity/v6/subject_zero.png",
+                  "assets/fractured_ages/textures/entity/v6/lightless_pontiff.png",
+                  "assets/fractured_ages/textures/entity/v4/aion.png",
+              ):
+                  if required not in archive.namelist():
+                      raise SystemExit(f"JAR is missing required content: {required}")
+
+          destination = Path(os.environ["GITHUB_WORKSPACE"]) / "ci-dist"
+          if destination.exists():
+              shutil.rmtree(destination)
+          destination.mkdir(parents=True)
+          shutil.copy2(jar, destination / jar.name)
+          digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+          (destination / "SHA256SUMS.txt").write_text(
+              f"{digest}  {jar.name}\n", encoding="utf-8"
+          )
+          print(f"Compiled JAR: {jar.name} ({jar.stat().st_size:,} bytes)")
+          print(f"SHA-256: {digest}")
+          (destination / "TEST_SCOPE.txt").write_text(
+              "This artifact was built with Java 17/Forge 1.20.1-47.4.10 and passed two headless "
+              "GameTest smoke tests (registries/templates and multipart entity persistence/damage). "
+              "It is NOT client-rendering, performance, full campaign, or multiplayer acceptance.\n",
+              encoding="utf-8")
+          print("Packaging checks passed; client visuals and full gameplay remain unverified.")
+          PY
+
+      - name: Upload compiled mod JAR
+        id: artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: FracturedAges-Art-V6-Forge-1.20.1-JAR
+          path: ci-dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Collect server and static validation logs
+        if: ${{ always() && steps.project.outputs.path != '' }}
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.path }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ci-logs"
+          if [ -d "$PROJECT_DIR/run/logs" ]; then
+            cp -r "$PROJECT_DIR/run/logs" "$GITHUB_WORKSPACE/ci-logs/minecraft-logs"
+          fi
+          if [ -d "$PROJECT_DIR/run/crash-reports" ]; then
+            cp -r "$PROJECT_DIR/run/crash-reports" "$GITHUB_WORKSPACE/ci-logs/crash-reports"
+          fi
+          if [ -f "$PROJECT_DIR/docs/colossus_v3/resource_checks.json" ]; then
+            cp "$PROJECT_DIR/docs/colossus_v3/resource_checks.json" "$GITHUB_WORKSPACE/ci-logs/"
+          fi
+
+      - name: Upload build logs even on failure
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: FracturedAges-Art-V6-build-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Write build summary
+        if: ${{ always() }}
+        env:
+          RESULT: ${{ job.status }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          {
+            echo "## 失序紀元 Art V6：Forge 1.20.1 建置結果"
+            echo ""
+            echo "狀態：$RESULT"
+            echo ""
+            if [ -n "$ARTIFACT_URL" ]; then
+              echo "[下載模組 JAR 壓縮包]($ARTIFACT_URL)"
+              echo ""
+              echo "解壓後取得 .jar；請先用獨立的 Forge 1.20.1 測試實例與新存檔測試。"
+            else
+              echo "尚未產出可下載的模組 JAR。請查看失敗步驟及 FracturedAges-Art-V6-build-logs。"
+            fi
+            echo ""
+            echo "成果僅在編譯、封裝及兩項 Forge GameTest 通過後提供。仍未驗證客戶端光照、動畫、完整戰鬥、效能與多人連線。"
+          } >> "$GITHUB_STEP_SUMMARY"
 
